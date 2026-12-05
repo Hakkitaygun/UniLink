@@ -4,6 +4,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 
 @Component
@@ -16,14 +18,18 @@ public class RiskScoreStore {
 
     private final ConcurrentHashMap<String, State> states = new ConcurrentHashMap<>();
 
-    @Value("${app.security.risk.half-life-minutes:10}")
-    private double halfLifeMinutes;
+    private final double halfLifeMinutes;
+    private final long holdSeconds;
+    private final double blockMinutes;
 
-    @Value("${app.security.risk.hold-seconds:60}")
-    private long holdSeconds;
-
-    @Value("${app.security.risk.block-minutes:15}")
-    private double blockMinutes;
+    public RiskScoreStore(
+            @Value("${app.security.risk.half-life-minutes:10}") double halfLifeMinutes,
+            @Value("${app.security.risk.hold-seconds:60}") long holdSeconds,
+            @Value("${app.security.risk.block-minutes:15}") double blockMinutes) {
+        this.halfLifeMinutes = halfLifeMinutes;
+        this.holdSeconds = holdSeconds;
+        this.blockMinutes = blockMinutes;
+    }
 
     /** Puan ekler (üst sınır 100) ve yeni puanı döner. 80'e ulaşınca geçici engel damgası konur. */
     public double add(String identity, double points, long nowMs) {
@@ -79,8 +85,8 @@ public class RiskScoreStore {
     }
 
     /** Şu an skoru anlamlı (>=1) ya da engelli tüm istemcilerin anlık görüntüsü; yüksekten düşüğe sıralı. */
-    public java.util.List<RiskSnapshot> snapshot(long nowMs) {
-        java.util.List<RiskSnapshot> out = new java.util.ArrayList<>();
+    public List<RiskSnapshot> snapshot(long nowMs) {
+        List<RiskSnapshot> out = new ArrayList<>();
         states.forEach((id, st) -> {
             double score = decay(st, nowMs);
             boolean blocked = st.blockedUntilMs() > nowMs;
