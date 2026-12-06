@@ -13,7 +13,14 @@ public class RiskScoreStore {
 
     private static final double BLOCK_THRESHOLD = 80;
 
-    private record State(double score, long updatedAtMs, long blockedUntilMs) {
+    /**
+     * Puanın hangi katmandan geldiği. YALNIZCA gösterim/atıf içindir:
+     * karar yolu (score, band, engel) bu bilgiden etkilenmez.
+     */
+    public enum Source { RULE, ML }
+
+    private record State(double score, double ruleScore, double mlScore,
+                         long updatedAtMs, long blockedUntilMs) {
     }
 
     private final ConcurrentHashMap<String, State> states = new ConcurrentHashMap<>();
@@ -31,8 +38,17 @@ public class RiskScoreStore {
         this.blockMinutes = blockMinutes;
     }
 
-    /** Puan ekler (üst sınır 100) ve yeni puanı döner. 80'e ulaşınca geçici engel damgası konur. */
+    /** Kural kaynaklı puan ekler. Davranışı değişmedi; kural motoru bunu çağırmaya devam eder. */
     public double add(String identity, double points, long nowMs) {
+        return add(identity, points, nowMs, Source.RULE);
+    }
+
+    /**
+     * Puan ekler (üst sınır 100) ve yeni puanı döner. 80'e ulaşınca geçici engel damgası konur.
+     * source yalnızca katkı sayaçlarını ayırmak için kullanılır; dönen puan ve engel kararı
+     * kaynaktan bağımsız olarak eskisiyle aynı şekilde hesaplanır.
+     */
+    public double add(String identity, double points, long nowMs, Source source) {
         return states.compute(identity, (key, old) -> {
             double current = old == null ? 0 : decay(old, nowMs);
             double updated = Math.min(100, current + points);
@@ -40,7 +56,17 @@ public class RiskScoreStore {
             if (updated >= BLOCK_THRESHOLD && blockedUntil <= nowMs) {
                 blockedUntil = nowMs + (long) (blockMinutes * 60_000);
             }
-            return new State(updated, nowMs, blockedUntil);
+
+            // Katkı sayaçları: karar yolunun dışında, aynı sönümleme kuralıyla taşınır.
+            double rule = old == null ? 0 : decayValue(old.ruleScore(), old.updatedAtMs(), nowMs);
+            double ml = old == null ? 0 : decayValue(old.mlScore(), old.updatedAtMs(), nowMs);
+            if (source == Source.ML) {
+                ml = Math.min(100, ml + points);
+            } else {
+                rule = Math.min(100, rule + points);
+            }
+
+            return new State(updated, rule, ml, nowMs, blockedUntil);
         }).score();
     }
 
@@ -72,9 +98,13 @@ public class RiskScoreStore {
 
     /** Tutma süresi bitmeden azalma yok; sonrasında yarı ömürle üstel azalma. */
     private double decay(State state, long nowMs) {
-        double elapsedMs = Math.max(0, nowMs - state.updatedAtMs() - holdSeconds * 1000);
+        return decayValue(state.score(), state.updatedAtMs(), nowMs);
+    }
+
+    private double decayValue(double value, long updatedAtMs, long nowMs) {
+        double elapsedMs = Math.max(0, nowMs - updatedAtMs - holdSeconds * 1000);
         double minutes = elapsedMs / 60_000.0;
-        return state.score() * Math.pow(0.5, minutes / halfLifeMinutes);
+        return value * Math.pow(0.5, minutes / halfLifeMinutes);
     }
 
     @Scheduled(fixedDelay = 60_000, initialDelay = 60_000)
@@ -91,14 +121,28 @@ public class RiskScoreStore {
             double score = decay(st, nowMs);
             boolean blocked = st.blockedUntilMs() > nowMs;
             if (score >= 1.0 || blocked) {
-                out.add(new RiskSnapshot(id, Math.round(score * 100.0) / 100.0,
-                        RiskBand.of(score).name(), blocked ? st.blockedUntilMs() : 0));
+                out.add(new RiskSnapshot(id,
+                        round2(score),
+                        round2(decayValue(st.ruleScore(), st.updatedAtMs(), nowMs)),
+                        round2(decayValue(st.mlScore(), st.updatedAtMs(), nowMs)),
+                        RiskBand.of(score).name(),
+                        blocked ? st.blockedUntilMs() : 0));
             }
         });
         out.sort((a, b) -> Double.compare(b.score(), a.score()));
         return out;
     }
 
-    public record RiskSnapshot(String identity, double score, String band, long blockedUntilMs) {
+    private static double round2(double value) {
+        return Math.round(value * 100.0) / 100.0;
+    }
+
+    /**
+     * score = karar için kullanılan puan (100 tavanlı).
+     * ruleScore / mlScore = aynı puana hangi katmanın ne kadar katkı verdiği.
+     * Tavan nedeniyle ruleScore + mlScore toplamı score'dan büyük olabilir; bunlar atıf içindir, aritmetik için değil.
+     */
+    public record RiskSnapshot(String identity, double score, double ruleScore, double mlScore,
+                               String band, long blockedUntilMs) {
     }
 }

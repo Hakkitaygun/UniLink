@@ -22,6 +22,7 @@ Uçlar:
     POST /score/batch [{..},..] -> çoklu pencere (altın test ve toplu işlem için)
 """
 import os
+from contextlib import asynccontextmanager
 from typing import List
 import numpy as np
 import joblib
@@ -30,7 +31,6 @@ from pydantic import BaseModel, Field
 
 MODEL_PATH = os.environ.get("UNILINK_ML_MODEL", "models/knn_model.joblib")
 
-app = FastAPI(title="UniLink ML Scoring", version="1.0")
 _model = None
 
 def model():
@@ -40,6 +40,26 @@ def model():
             raise HTTPException(503, f"Model yok: {MODEL_PATH}. Önce train_model.py çalıştır.")
         _model = joblib.load(MODEL_PATH)
     return _model
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """Modeli acilista yukle: ilk /score istegi joblib.load'u beklemesin.
+
+    Java tarafi 800 ms sonra vazgectigi icin, model tembel yuklenirse yeniden
+    baslatmadan sonraki ilk ML taramasi kaciyordu.
+    (Konsol kodlamasi Windows'ta degisebildigi icin bu satirlar ASCII yazildi.)
+    """
+    try:
+        model()
+        print(f"[unilink-ml] Model yuklendi: {MODEL_PATH}")
+    except Exception as exc:
+        print(f"[unilink-ml] Model YUKLENEMEDI: {exc}")
+    yield
+
+
+app = FastAPI(title="UniLink ML Scoring", version="1.0", lifespan=lifespan)
+
 
 class Features(BaseModel):
     req_count: float = Field(ge=0)
