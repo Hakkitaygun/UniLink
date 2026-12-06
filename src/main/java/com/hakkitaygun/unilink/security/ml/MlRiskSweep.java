@@ -33,10 +33,12 @@ public class MlRiskSweep {
                    count(DISTINCT NULLIF(login_identifier_hash, ''))                           AS distinct_login_ids,
                    coalesce(count(*) FILTER (WHERE http_method IN ('POST','PUT','PATCH','DELETE'))::float
                             / nullif(count(*), 0), 0)                                          AS write_ratio,
-                   count(*) FILTER (WHERE path_pattern LIKE '/api/admin/%')                    AS admin_path_hits
+                   count(*) FILTER (WHERE path_pattern LIKE '/api/admin/%'
+                                      AND status_code IN (401, 403, 404))               AS admin_path_hits
             FROM security_events
             WHERE occurred_at >= ? AND occurred_at < ? AND status_code <> 429
             GROUP BY ip_address
+            HAVING count(*) >= 2   -- tek istekli dakika: eğitim dağılımı dışında, yanlış pozitif kaynağı
             """;
 
     private final JdbcTemplate jdbc;
@@ -83,7 +85,7 @@ public class MlRiskSweep {
         for (Object[] row : rows) {
             double mlScore = ml.score((MlFeatures) row[1]);
             if (mlScore > 0) {                                  // ml_score>0  ==  anomali (eşiğin üstünde)
-                riskStore.add("ip:" + row[0], 0.4 * mlScore * 100, now);   // kural motoruyla AYNI anahtar (ip: öneki)
+                riskStore.add("ip:" + row[0], 0.4 * mlScore * 100, now, RiskScoreStore.Source.ML);   // kural motoruyla AYNI anahtar (ip: öneki)
                 flagged++;
             }
         }

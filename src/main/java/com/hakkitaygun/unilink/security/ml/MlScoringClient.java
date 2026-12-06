@@ -1,9 +1,11 @@
 package com.hakkitaygun.unilink.security.ml;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
@@ -11,6 +13,7 @@ import org.springframework.web.client.RestClient;
 
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
 @Component
@@ -19,22 +22,53 @@ public class MlScoringClient {
     private static final Logger log = LoggerFactory.getLogger(MlScoringClient.class);
 
     private final boolean enabled;
+    private final String baseUrl;
     private final RestClient client;
     private final AtomicLong lastWarn = new AtomicLong();
+    /** Servis en son yanıt verdi mi? Yalnızca log için; skorlama kararı bundan etkilenmez. */
+    private final AtomicBoolean up = new AtomicBoolean(false);
 
     public MlScoringClient(
+            RestClient.Builder builder,
             @Value("${app.security.ml.enabled:false}") boolean enabled,
             @Value("${app.security.ml.base-url:http://127.0.0.1:8000}") String baseUrl,
             @Value("${app.security.ml.timeout-ms:800}") long timeoutMs) {
         this.enabled = enabled;
+        this.baseUrl = baseUrl;
         SimpleClientHttpRequestFactory rf = new SimpleClientHttpRequestFactory();
         rf.setConnectTimeout(Duration.ofMillis(timeoutMs));
         rf.setReadTimeout(Duration.ofMillis(timeoutMs));
-        this.client = RestClient.builder().baseUrl(baseUrl).requestFactory(rf).build();
+        this.client = builder.clone()
+                .baseUrl(baseUrl)
+                .requestFactory(rf)
+                .defaultHeader(HttpHeaders.ACCEPT, MediaType.APPLICATION_JSON_VALUE)
+                .build();
     }
 
     public boolean isEnabled() {
         return enabled;
+    }
+
+    /** Açılışta bir kez: servis ayakta mı, log'a tek satır yaz. Skorlamayı etkilemez. */
+    @PostConstruct
+    void logStartupHealth() {
+        if (!enabled) {
+            log.info("ML skorlama kapalı (app.security.ml.enabled=false) — yalnızca kural skoru çalışacak.");
+            return;
+        }
+        try {
+            Map<?, ?> body = client.get().uri("/health").retrieve().body(Map.class);
+            if (body == null) {
+                throw new IllegalStateException("boş yanıt");
+            }
+            up.set(true);
+            log.info("ML servisi ayakta — {} (model: {}, eşik: {})",
+                    baseUrl, body.get("model"), body.get("threshold"));
+        } catch (Exception e) {
+            up.set(false);
+            log.warn("ML servisi KAPALI — {} erişilemiyor, yalnızca kural skoru çalışacak: {}",
+                    baseUrl, e.toString());
+        }
     }
 
     /** ml_score [0,1]; servis kapalı veya erişilemezse 0.0 (yalnızca kural skoru = fallback). */
@@ -55,10 +89,26 @@ public class MlScoringClient {
             MlResponse r = client.post().uri("/score")
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(body).retrieve().body(MlResponse.class);
-            return r == null ? 0.0 : Math.max(0.0, Math.min(1.0, r.mlScore()));
+            double value = r == null ? 0.0 : Math.max(0.0, Math.min(1.0, r.mlScore()));
+            markUp();
+            return value;
         } catch (Exception e) {
-            warnThrottled(e);
+            markDown(e);
             return 0.0;   // servis yoksa sistem kural skoruyla çalışmaya devam eder
+        }
+    }
+
+    private void markUp() {
+        if (up.compareAndSet(false, true)) {
+            log.info("ML servisi yanıt veriyor, hibrit skorlama devrede.");
+        }
+    }
+
+    private void markDown(Exception e) {
+        if (up.compareAndSet(true, false)) {
+            log.warn("ML servisi düştü, yalnızca kural skoru kullanılacak: {}", e.toString());
+        } else {
+            warnThrottled(e);
         }
     }
 

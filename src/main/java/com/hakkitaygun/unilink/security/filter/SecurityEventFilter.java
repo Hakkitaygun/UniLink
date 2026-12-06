@@ -36,6 +36,8 @@ public class SecurityEventFilter extends OncePerRequestFilter {
     private static final Pattern UUID_SEGMENT = Pattern.compile(
             "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
 
+    public static final String LOGIN_IDENTIFIER_ATTRIBUTE = "unilink.loginIdentifierHash";
+
     private final SecurityEventService securityEventService;
     private final JwtDecoder jwtDecoder;
 
@@ -87,6 +89,7 @@ public class SecurityEventFilter extends OncePerRequestFilter {
                 .statusCode(status)
                 .durationMs((int) ((System.nanoTime() - start) / 1_000_000))
                 .userAgent(request.getHeader(HttpHeaders.USER_AGENT))
+                .loginIdentifierHash(loginIdentifierHash(request))
                 .build();
 
         try {
@@ -164,6 +167,11 @@ public class SecurityEventFilter extends OncePerRequestFilter {
         } catch (Exception ex) {
             return null;
         }
+    }
+
+    private String loginIdentifierHash(HttpServletRequest request) {
+        Object value = request.getAttribute(LOGIN_IDENTIFIER_ATTRIBUTE);
+        return value instanceof String hash && !hash.isBlank() ? hash : null;
     }
 
     private String clientIp(HttpServletRequest request) {

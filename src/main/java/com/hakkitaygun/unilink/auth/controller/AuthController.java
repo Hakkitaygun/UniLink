@@ -2,6 +2,9 @@ package com.hakkitaygun.unilink.auth.controller;
 
 import com.hakkitaygun.unilink.auth.dto.*;
 import com.hakkitaygun.unilink.auth.service.AuthService;
+import com.hakkitaygun.unilink.common.util.LoginIdentifier;
+import com.hakkitaygun.unilink.security.filter.SecurityEventFilter;
+import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
@@ -30,7 +33,11 @@ public class AuthController {
     }
 
     @PostMapping("/login")
-    public ResponseEntity<LoginResponse> login(@Valid @RequestBody LoginRequest request) {
+    public ResponseEntity<LoginResponse> login(@Valid @RequestBody LoginRequest request,
+                                               HttpServletRequest httpRequest) {
+        // Servisten ÖNCE: başarısız girişte de kaydedilsin (servis exception fırlatıyor)
+        httpRequest.setAttribute(SecurityEventFilter.LOGIN_IDENTIFIER_ATTRIBUTE,
+                LoginIdentifier.hash(request.email()));
         return ResponseEntity.ok(authService.login(request));
     }
 
