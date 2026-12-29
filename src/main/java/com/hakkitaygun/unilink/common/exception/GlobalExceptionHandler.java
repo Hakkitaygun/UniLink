@@ -1,5 +1,6 @@
 package com.hakkitaygun.unilink.common.exception;
 
+import com.hakkitaygun.unilink.auth.exception.AccountLockedException;
 import jakarta.servlet.http.HttpServletRequest;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -26,6 +27,15 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(ApiException.class)
     public ResponseEntity<ApiError> handleApiException(ApiException ex, HttpServletRequest request) {
         return build(ex.getStatus(), ex.getMessage(), request);
+    }
+
+    /** Hesap kilidi: gövde diğerleriyle aynı, ek olarak Retry-After başlığı döner. */
+    @ExceptionHandler(AccountLockedException.class)
+    public ResponseEntity<ApiError> handleAccountLocked(AccountLockedException ex,
+                                                        HttpServletRequest request) {
+        return ResponseEntity.status(ex.getStatus())
+                .header("Retry-After", String.valueOf(ex.getRetryAfterSeconds()))
+                .body(build(ex.getStatus(), ex.getMessage(), request).getBody());
     }
 
     @ExceptionHandler(MethodArgumentNotValidException.class)

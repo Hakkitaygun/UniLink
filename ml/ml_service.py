@@ -1,64 +1,91 @@
 #!/usr/bin/env python3
-r"""UniLink ML - ADIM 6: FastAPI anomali skorlama servisi (hibrit skorun canlı ML tarafı).
+r"""UniLink ML - FastAPI anomali skorlama servisi (hibrit skorun canlı ML tarafı).
 
-Backend (Java) her (ip, dakika) penceresi için 10 özelliği JSON olarak gönderir; bu servis
-kaydedilmiş kNN modeliyle ml_score (0-1) döndürür. Hibrit riski Java hesaplar:
+Backend (Java) her (kimlik, dakika) penceresi için 10 özelliği JSON olarak gönderir; bu
+servis kaydedilmiş kNN modeliyle ml_score (0-1) döndürür. Hibrit riski Java hesaplar:
     risk = min(100, kuralSkoru + 0.4 * ml_score * 100)
 Servis erişilemezse Java yalnızca kural skoruna düşer (fallback) - bu yüzden servis
 "durum bilgisiz" ve hızlıdır.
 
+İKİ EKSEN
+Aynı yöntemle eğitilmiş iki model yüklenir ve `axis` sorgu parametresiyle seçilir:
+    axis=ip   (varsayılan) -> models/knn_ip.joblib    | kova: ip:<adres>
+    axis=user              -> models/knn_user.joblib  | kova: user:<uuid>
+Eksenler farklı eşiklere sahiptir, çünkü her biri kendi doğrulama dağılımından
+kalibre edilir. Varsayılan `ip` olduğu için eksen göndermeyen eski çağrılar
+davranış değiştirmeden çalışır.
+
 Özellik hesabını SERVİS DEĞİL Java yapar (canlı security_events'ten); böylece ML yüzeyi
-tek bir sözleşmeye (10 sayı) indirgenir. Java/Python özellik tutarlılığı ayrı "altın test"
-dosyasıyla doğrulanacak.
+tek bir sözleşmeye (10 sayı) indirgenir.
 
 Çalıştırma (backend\ml içinden):
     python -m pip install fastapi uvicorn
     uvicorn ml_service:app --host 127.0.0.1 --port 8000
-Model: models/knn_model.joblib (train_model.py üretir).
+Modeller: train_two_axes.py üretir.
 
 Uçlar:
-    GET  /health              -> model yüklü mü, eşik ve özellik sırası
-    POST /score   {özellikler} -> tek pencere skoru
-    POST /score/batch [{..},..] -> çoklu pencere (altın test ve toplu işlem için)
+    GET  /health                      -> iki modelin durumu, eşikleri, özellik sırası
+    POST /score?axis=ip|user          -> tek pencere skoru
+    POST /score/batch?axis=ip|user    -> çoklu pencere (altın test ve toplu işlem için)
 """
 import os
 from contextlib import asynccontextmanager
-from typing import List
+from typing import List, Literal
 import numpy as np
 import joblib
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from pydantic import BaseModel, Field
 
-MODEL_PATH = os.environ.get("UNILINK_ML_MODEL", "models/knn_model.joblib")
+# Eksen -> model yolu. Ortam değişkeniyle geçersiz kılınabilir (geri dönüş için).
+MODEL_PATHS = {
+    "ip":   os.environ.get("UNILINK_ML_MODEL_IP", "models/knn_ip.joblib"),
+    "user": os.environ.get("UNILINK_ML_MODEL_USER", "models/knn_user.joblib"),
+}
+# v3 modelleri yoksa IP ekseni eski tek-eksenli modele düşer: eski bir kopya da çalışır.
+LEGACY_IP_PATH = os.environ.get("UNILINK_ML_MODEL", "models/knn_model.joblib")
 
-_model = None
+_models = {}
 
-def model():
-    global _model
-    if _model is None:
-        if not os.path.exists(MODEL_PATH):
-            raise HTTPException(503, f"Model yok: {MODEL_PATH}. Önce train_model.py çalıştır.")
-        _model = joblib.load(MODEL_PATH)
-    return _model
+
+def _path(axis: str) -> str:
+    p = MODEL_PATHS[axis]
+    if axis == "ip" and not os.path.exists(p) and os.path.exists(LEGACY_IP_PATH):
+        return LEGACY_IP_PATH
+    return p
+
+
+def model(axis: str = "ip"):
+    if axis not in MODEL_PATHS:
+        raise HTTPException(400, f"Bilinmeyen eksen: {axis}. Geçerli: ip, user")
+    if axis not in _models:
+        p = _path(axis)
+        if not os.path.exists(p):
+            raise HTTPException(503, f"Model yok: {p}. Önce train_two_axes.py çalıştır.")
+        _models[axis] = joblib.load(p)
+    return _models[axis]
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    """Modeli acilista yukle: ilk /score istegi joblib.load'u beklemesin.
+    """Modelleri acilista yukle: ilk /score istegi joblib.load'u beklemesin.
 
     Java tarafi 800 ms sonra vazgectigi icin, model tembel yuklenirse yeniden
     baslatmadan sonraki ilk ML taramasi kaciyordu.
     (Konsol kodlamasi Windows'ta degisebildigi icin bu satirlar ASCII yazildi.)
     """
-    try:
-        model()
-        print(f"[unilink-ml] Model yuklendi: {MODEL_PATH}")
-    except Exception as exc:
-        print(f"[unilink-ml] Model YUKLENEMEDI: {exc}")
+    for axis in MODEL_PATHS:
+        try:
+            m = model(axis)
+            print(f"[unilink-ml] Model yuklendi: {axis:4s} <- {_path(axis)} "
+                  f"(esik {m['threshold']:.4f})", flush=True)
+        except Exception as exc:
+            print(f"[unilink-ml] Model YUKLENEMEDI ({axis}): {exc}", flush=True)
     yield
 
 
-app = FastAPI(title="UniLink ML Scoring", version="1.0", lifespan=lifespan)
+app = FastAPI(title="UniLink ML Scoring", version="2.0", lifespan=lifespan)
+
+Axis = Literal["ip", "user"]
 
 
 class Features(BaseModel):
@@ -73,17 +100,19 @@ class Features(BaseModel):
     write_ratio: float = Field(ge=0, le=1)
     admin_path_hits: float = Field(ge=0)
 
-def score_many(items: List[Features]):
-    m = model()
+
+def score_many(items: List[Features], axis: str):
+    m = model(axis)
     order = m["features"]
     X = np.array([[getattr(it, f) for f in order] for it in items], float)
     X[:, m["count_cols_log1p"]] = np.log1p(X[:, m["count_cols_log1p"]])
     dist = m["nn"].kneighbors(m["scaler"].transform(X))[0].mean(axis=1)
     thr, scale = m["threshold"], m["scale"]
-    ml = np.clip((dist - thr) / scale, 0.0, 1.0)          # train_model.py ile aynı eşleme
+    ml = np.clip((dist - thr) / scale, 0.0, 1.0)          # train_two_axes.py ile aynı eşleme
     out = []
     for d, s in zip(dist, ml):
         out.append({
+            "axis": axis,
             "ml_score": round(float(s), 4),               # hibritte kullanılan [0,1] skor
             "distance": round(float(d), 4),
             "threshold": round(float(thr), 4),
@@ -92,16 +121,28 @@ def score_many(items: List[Features]):
         })
     return out
 
+
 @app.get("/health")
 def health():
-    m = model()
-    return {"status": "ok", "model": "knn", "threshold": round(float(m["threshold"]), 4),
-            "features": m["features"]}
+    eksenler = {}
+    for axis in MODEL_PATHS:
+        try:
+            m = model(axis)
+            eksenler[axis] = {"status": "ok", "path": _path(axis),
+                              "threshold": round(float(m["threshold"]), 4),
+                              "trained_axis": m.get("axis", "ip_address")}
+        except HTTPException as exc:
+            eksenler[axis] = {"status": "missing", "path": _path(axis), "detail": exc.detail}
+    ip = model("ip")   # eski alanlar: Java açılış log'u bunları okuyor
+    return {"status": "ok", "model": "knn", "threshold": round(float(ip["threshold"]), 4),
+            "features": ip["features"], "axes": eksenler}
+
 
 @app.post("/score")
-def score(f: Features):
-    return score_many([f])[0]
+def score(f: Features, axis: Axis = Query("ip")):
+    return score_many([f], axis)[0]
+
 
 @app.post("/score/batch")
-def score_batch(items: List[Features]):
-    return score_many(items)
+def score_batch(items: List[Features], axis: Axis = Query("ip")):
+    return score_many(items, axis)

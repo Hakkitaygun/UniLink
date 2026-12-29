@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """UniLink ML - ADIM 3: olay CSV'lerini istemci-dakikası özelliklerine çevirir.
 
-features.sql ile BİREBİR aynı tanım (v1):
+features.sql ile BİREBİR aynı tanım:
   * birim: (ip_address, 1 dakikalık pencere)
   * status_code = 429 satırları hiçbir özelliğe girmez
   * c401 yalnızca ACCESS_DENIED + 401; giriş hataları login_fail_count'ta
+  * req_count = 1 olan dakikalar elenir (HAVING count(*) >= 2)
+  * admin_path_hits yalnızca 401/403/404 olan admin isteklerini sayar
 Kullanım:  python build_features.py
 Girdi : data/normal_events.csv, data/attack_events.csv
 Çıktı : data/features_normal.csv, data/features_attack.csv
@@ -29,7 +31,8 @@ def compute_features(events):
         "login_fail_count": sum(e["event_type"] == "LOGIN_FAILURE" for e in events),
         "distinct_login_ids": len({e["login_identifier_hash"] for e in events if e["login_identifier_hash"]}),
         "write_ratio": sum(e["http_method"] in WRITE_METHODS for e in events) / n if n else 0.0,
-        "admin_path_hits": sum(e["path_pattern"].startswith("/api/admin/") for e in events),
+        "admin_path_hits": sum(e["path_pattern"].startswith("/api/admin/")
+                               and int(e["status_code"]) in (401, 403, 404) for e in events),
     }
 
 def minute_key(occurred_at):
@@ -45,6 +48,8 @@ def convert(src, dst):
             groups[(e["ip_address"], minute_key(e["occurred_at"]))].append(e)
     rows = []
     for (ip, minute), ev in groups.items():
+        if len(ev) < 2:                      # features.sql: HAVING count(*) >= 2
+            continue
         r = {"ip_address": ip, "minute": minute}
         r.update(compute_features(ev))
         r["label"], r["profile"] = ev[0]["label"], ev[0]["profile"]

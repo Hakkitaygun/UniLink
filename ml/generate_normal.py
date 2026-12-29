@@ -37,7 +37,12 @@ TECHS = ("GET", "/api/technologies")
 SAVE = ("PUT", "/api/saved-postings/{postingId}")
 
 V2 = False
+V3 = False
 NAT_IPS = [f"10.20.0.{i}" for i in range(1, 7)]   # v2: kampüs NAT/eduroam ortak IP'leri
+NAT_IPS_V3 = [f"10.20.0.{i}" for i in range(1, 5)]        # v3: daha az IP, daha kalabalık
+MOBIL_IPS = [f"10.60.{i // 250}.{i % 250 + 1}" for i in range(400)]   # v3: mobil veri havuzu
+ADMIN_RISKY = ("GET", "/api/admin/security/risky-clients")
+ADMIN_SUMMARY = ("GET", "/api/admin/security/summary")
 
 def sha(s): return hashlib.sha256(s.encode()).hexdigest()
 
@@ -46,10 +51,32 @@ class Client:
         self.profile = profile
         self.user_id = str(uuid.UUID(int=rnd.getrandbits(128), version=4))
         self.ip = f"192.168.{idx // 250}.{idx % 250 + 1}" if rnd.random() < 0.9 else f"2001:db8::{idx:x}"
-        if V2 and rnd.random() < 0.12:                      # %12 istemci ortak IP arkasında
+        if V3:
+            if rnd.random() < 0.35:                         # v3: %35 istemci ortak IP arkasında
+                self.ip = rnd.choice(NAT_IPS_V3)
+        elif V2 and rnd.random() < 0.12:                    # v2: %12 istemci ortak IP arkasında
             self.ip = rnd.choice(NAT_IPS)
+        self.ips = [self.ip]            # dolaşım planı; tek elemanlıysa IP sabit
+        self.switch_at = []             # oturumun kaçıncı dakikasında IP değişiyor
         self.ua = rnd.choice(USER_AGENTS)
         self.email = f"user{idx}@uni.edu.tr"
+
+def setup_roaming(rnd, c, session_len):
+    """N1: istemcilerin ~%15'i oturum ortasında IP değiştirir (kampüs wi-fi <-> mobil veri)."""
+    if not V3 or session_len < 6 or rnd.random() >= 0.15:
+        return
+    kac = 1 if rnd.random() < 0.75 else 2
+    noktalar = sorted(rnd.sample(range(2, session_len - 1), min(kac, session_len - 3)))
+    for _ in noktalar:
+        c.ips.append(rnd.choice(MOBIL_IPS))
+    c.switch_at = noktalar
+
+
+def ip_for(c, k):
+    """Oturumun k'nci dakikasında istemcinin IP'si."""
+    i = sum(1 for nokta in c.switch_at if k >= nokta)
+    return c.ips[min(i, len(c.ips) - 1)]
+
 
 def browse_pick(rnd):
     r = rnd.random()
@@ -91,6 +118,16 @@ def gen_minute(rnd, c, minute_start, first_minute):
         for _ in range(typos):
             ev.append(make_event(rnd, t(), c, "POST", "/api/auth/login", 401, "LOGIN_FAILURE", login=True))
         ev.append(make_event(rnd, t(), c, "POST", "/api/auth/login", 200, "LOGIN_SUCCESS", login=True))
+
+    if p == "admin":                                          # N3: meşru yönetici oturumu
+        for _ in range(rnd.randint(10, 14)):                  # panel ~5 sn'de bir yokluyor
+            ev.append(make_event(rnd, t(), c, ADMIN_RISKY[0], ADMIN_RISKY[1], 200))
+        for _ in range(rnd.randint(1, 3)):
+            ev.append(make_event(rnd, t(), c, ADMIN_SUMMARY[0], ADMIN_SUMMARY[1], 200))
+        for _ in range(rnd.randint(0, 4)):                    # arada normal gezinme
+            m, path = browse_pick(rnd)
+            ev.append(make_event(rnd, t(), c, m, path, browse_status(rnd, m, path)))
+        return ev
 
     if p in ("browser", "login_user", "token_expiry"):
         n = rnd.randint(2, 10)
@@ -136,25 +173,45 @@ PROFILE_WEIGHTS = [("browser", .35), ("applicant", .25), ("owner", .15),
 PROFILE_WEIGHTS_V2 = [("browser", .28), ("applicant", .22), ("owner", .14), ("login_user", .12),
                       ("burst_ui", .10), ("token_expiry", .04), ("busy_browser", .10)]
 
+# v3: v2 ile aynı, browser payından 0.01 alınıp meşru yönetici profiline verildi
+PROFILE_WEIGHTS_V3 = [("browser", .27), ("applicant", .22), ("owner", .14), ("login_user", .12),
+                      ("burst_ui", .10), ("token_expiry", .04), ("busy_browser", .10), ("admin", .01)]
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--clients", type=int, default=450)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default="data/normal_events.csv")
     ap.add_argument("--v2", action="store_true", help="daha zor normal davranış")
+    ap.add_argument("--v3", action="store_true",
+                    help="v2 + dolaşan kullanıcı (N1), kalabalık NAT (N2), meşru yönetici (N3)")
     a = ap.parse_args()
-    global V2
-    V2 = a.v2
+    global V2, V3
+    V3 = a.v3
+    V2 = a.v2 or a.v3          # v3, v2'nin üzerine kurulur
     rnd = random.Random(a.seed)
     start = datetime(2026, 11, 1, 6, 0, tzinfo=timezone.utc)
-    names, weights = zip(*(PROFILE_WEIGHTS_V2 if V2 else PROFILE_WEIGHTS))
+    if V3:
+        names, weights = zip(*PROFILE_WEIGHTS_V3)
+    elif V2:
+        names, weights = zip(*PROFILE_WEIGHTS_V2)
+    else:
+        names, weights = zip(*PROFILE_WEIGHTS)
     rows, client_minutes = [], 0
     for i in range(a.clients):
         c = Client(rnd, rnd.choices(names, weights)[0], i)
         session_len = rnd.randint(15, 90)                       # aktif dakika sayısı
-        offset = rnd.randint(0, 24 * 60 - session_len)          # günün bir yerinde
+        if V3 and c.ip in NAT_IPS_V3:
+            # N2: kampüs IP'leri ders saatlerinde yoğunlaşır, aynı anda çok kullanıcı olur
+            blok = rnd.choice([9, 11, 13, 15, 17])
+            offset = blok * 60 + rnd.randint(0, 120 - min(session_len, 119))
+        else:
+            offset = rnd.randint(0, 24 * 60 - session_len)      # günün bir yerinde
+        setup_roaming(rnd, c, session_len)
         for k in range(session_len):
             ms = start + timedelta(minutes=offset + k)
+            if V3:
+                c.ip = ip_for(c, k)
             rows.extend(gen_minute(rnd, c, ms, k == 0))
             client_minutes += 1
     rows.sort(key=lambda e: e["occurred_at"])

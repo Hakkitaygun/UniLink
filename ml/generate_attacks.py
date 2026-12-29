@@ -8,10 +8,12 @@ NOT: 429 olayı üretilmez (özelliklerin dışında tutuluyor). path_pattern de
 düzelttiğimiz SecurityEventFilter davranışıyla uyumludur:
   anonim bilinmeyen yol -> /api/**, kimlikli bilinmeyen yol -> /**, admin -> /api/admin/**
 """
-import argparse, csv, os, random
+import argparse, csv, os, random, uuid
 from datetime import datetime, timedelta, timezone
 from generate_normal import (Client, make_event, browse_pick, browse_status, COLUMNS,
-                             DETAIL, FEED)
+                             DETAIL, FEED, APPLY, MINE)
+
+V3 = False          # yeni varyantlar yalnızca --v3 ile üretilir (eski dosya korunur)
 
 ATTACK_UAS = ["python-requests/2.31.0", "curl/8.4.0", "Go-http-client/1.1", "sqlmap-like-scanner/1.0"]
 
@@ -89,6 +91,50 @@ def admin_stealth(rnd, c, t):
            for _ in range(rnd.randint(1, 2))]
     return out + blend(rnd, c, "admin_probe", "stealth", t, 2, 6)
 
+def idor_rotating(rnd, c, t):
+    """A1: oturum açmış, yavaş yoklayan, birkaç dakikada bir IP değiştiren saldırgan.
+
+    Kimlik (user_id) sabit kalır, IP değişir: kullanıcı bazlı kimliğin yakalamak için
+    var olduğu durum. VPN veya proxy havuzu kullanan saldırganı temsil eder.
+    """
+    if not hasattr(c, "rot_ips"):
+        c.rot_ips = [f"203.0.{rnd.randint(0, 255)}.{rnd.randint(1, 250)}"
+                     for _ in range(rnd.randint(3, 6))]
+        c.rot_i = 0
+    if rnd.random() < 0.40:                      # ortalama 2-3 dakikada bir IP değişir
+        c.rot_i = (c.rot_i + 1) % len(c.rot_ips)
+    c.ip = c.rot_ips[c.rot_i]
+    out = [ev(rnd, c, t(), "idor", "rotating", DETAIL[0], DETAIL[1], 404)
+           for _ in range(rnd.randint(3, 4))]
+    return out + blend(rnd, c, "idor", "rotating", t, 3, 8)
+
+
+def stuffing_farm(rnd, c, t):
+    """A2: tek IP, çok sayıda hesap; hesap başına çok az istek.
+
+    Toplam IP seviyesinde görünür (yüksek istek sayısı ve yazma oranı), hesap
+    seviyesinde neredeyse görünmez. Kullanıcı bazlı kimliğin KAYBETTİĞİ durum.
+    """
+    if not hasattr(c, "farm_users"):
+        c.farm_users = [str(uuid.UUID(int=rnd.getrandbits(128), version=4))
+                        for _ in range(rnd.randint(20, 40))]
+    gercek = c.user_id
+    out = []
+    for _ in range(rnd.randint(10, 20)):
+        c.user_id = rnd.choice(c.farm_users)     # her istek başka bir hesaptan
+        r = rnd.random()
+        if r < 0.70:
+            m, path, st = APPLY[0], APPLY[1], (409 if rnd.random() < 0.15 else 201)
+        elif r < 0.85:
+            m, path, st = MINE[0], MINE[1], 200
+        else:
+            m, path = browse_pick(rnd)
+            st = browse_status(rnd, m, path)
+        out.append(ev(rnd, c, t(), "stuffing", "farm", m, path, st))
+    c.user_id = gercek
+    return out
+
+
 def scraper(rnd, c, t):
     out = []
     for _ in range(rnd.randint(60, 200)):
@@ -112,16 +158,25 @@ VARIANTS = [
     ("scraper", 20, 5, 20, scraper),
 ]
 
+# v3 ile eklenen senaryolar (deney tasarımı A1 ve A2)
+VARIANTS_V3 = [
+    ("idor_rotating", 25, 10, 30, idor_rotating),
+    ("stuffing_farm", 20, 3, 12, stuffing_farm),
+]
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--seed", type=int, default=7)
     ap.add_argument("--scale", type=float, default=1.0, help="saldırgan sayısı çarpanı")
     ap.add_argument("--out", default="data/attack_events.csv")
+    ap.add_argument("--v3", action="store_true", help="A1 ve A2 senaryolarını da üret")
     a = ap.parse_args()
+    global V3
+    V3 = a.v3
     rnd = random.Random(a.seed)
     start = datetime(2026, 11, 1, 6, 0, tzinfo=timezone.utc)
     rows, attacker_minutes, idx = [], 0, 0
-    for name, n_attackers, lo, hi, fn in VARIANTS:
+    for name, n_attackers, lo, hi, fn in (VARIANTS + VARIANTS_V3 if V3 else VARIANTS):
         for _ in range(max(1, int(n_attackers * a.scale))):
             c = Client(rnd, name, 1000 + idx)
             c.ip = f"198.51.{idx // 250}.{idx % 250 + 1}"

@@ -64,6 +64,10 @@ public class MlScoringClient {
             up.set(true);
             log.info("ML servisi ayakta — {} (model: {}, eşik: {})",
                     baseUrl, body.get("model"), body.get("threshold"));
+            if (body.get("axes") instanceof Map<?, ?> axes) {
+                axes.forEach((axis, info) -> log.info("  ML ekseni {}: {}", axis,
+                        info instanceof Map<?, ?> m ? m.get("status") + ", eşik " + m.get("threshold") : info));
+            }
         } catch (Exception e) {
             up.set(false);
             log.warn("ML servisi KAPALI — {} erişilemiyor, yalnızca kural skoru çalışacak: {}",
@@ -71,8 +75,17 @@ public class MlScoringClient {
         }
     }
 
-    /** ml_score [0,1]; servis kapalı veya erişilemezse 0.0 (yalnızca kural skoru = fallback). */
+    /** ml_score [0,1]; IP ekseni (geriye dönük uyumluluk için varsayılan). */
     public double score(MlFeatures f) {
+        return score(f, "ip");
+    }
+
+    /**
+     * ml_score [0,1]; servis kapalı veya erişilemezse 0.0 (yalnızca kural skoru = fallback).
+     *
+     * @param axis {@code "ip"} veya {@code "user"} — servis o eksene ait modeli ve eşiği kullanır.
+     */
+    public double score(MlFeatures f, String axis) {
         if (!enabled) return 0.0;
         try {
             Map<String, Object> body = Map.ofEntries(
@@ -86,7 +99,7 @@ public class MlScoringClient {
                     Map.entry("distinct_login_ids", f.distinctLoginIds()),
                     Map.entry("write_ratio", f.writeRatio()),
                     Map.entry("admin_path_hits", f.adminPathHits()));
-            MlResponse r = client.post().uri("/score")
+            MlResponse r = client.post().uri("/score?axis={axis}", axis)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(body).retrieve().body(MlResponse.class);
             double value = r == null ? 0.0 : Math.max(0.0, Math.min(1.0, r.mlScore()));

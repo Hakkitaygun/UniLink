@@ -5,6 +5,9 @@ import com.hakkitaygun.unilink.auth.entity.VerificationToken;
 import com.hakkitaygun.unilink.auth.enums.TokenType;
 import com.hakkitaygun.unilink.auth.exception.*;
 import com.hakkitaygun.unilink.auth.repository.VerificationTokenRepository;
+import com.hakkitaygun.unilink.common.util.LoginIdentifier;
+import com.hakkitaygun.unilink.security.risk.RiskScoreStore;
+import com.hakkitaygun.unilink.security.risk.rule.AccountLockoutRule;
 import com.hakkitaygun.unilink.user.entity.Profile;
 import com.hakkitaygun.unilink.user.entity.User;
 import com.hakkitaygun.unilink.user.repository.ProfileRepository;
@@ -29,6 +32,7 @@ public class AuthService {
     private final JwtService jwtService;
     private final RefreshTokenService refreshTokenService;
     private final TokenGenerator tokenGenerator;
+    private final RiskScoreStore riskScoreStore;
 
 
     @Transactional
@@ -84,6 +88,18 @@ public class AuthService {
     @Transactional
     public LoginResponse login(LoginRequest request) {
         String email = User.normalizeEmail(request.email());
+
+        // Hesap kilidi, kullanıcı aranmadan önce kontrol edilir: yanıt farkı üzerinden
+        // hesabın var olup olmadığı sızmasın. Kilitliyken doğru parola da kabul edilmez.
+        String loginHash = LoginIdentifier.hash(email);
+        if (loginHash != null) {
+            long simdi = System.currentTimeMillis();
+            long kilitBitis = riskScoreStore.blockedUntil(AccountLockoutRule.PREFIX + loginHash, simdi);
+            if (kilitBitis > 0) {
+                throw new AccountLockedException(Math.max(1, (kilitBitis - simdi + 999) / 1000));
+            }
+        }
+
         User user = userRepository.findByEmail(email)
                 .orElseThrow(InvalidCredentialsException::new);
 
