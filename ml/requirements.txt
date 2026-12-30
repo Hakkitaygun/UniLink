@@ -1,0 +1,11 @@
+# Modeller scikit-learn 1.9.1 ile eğitildi (sürüm joblib dosyalarının içinde kayıtlı).
+# Başka bir sürümle açmak InconsistentVersionWarning verir ve kNN sonuçlarını
+# sessizce kaydırabilir. Modelleri yeniden eğitirsen bu dosyayı da güncelle.
+scikit-learn==1.9.1
+numpy==2.6.0
+scipy==1.18.1
+joblib==1.6.0
+
+fastapi==0.162.5
+uvicorn==0.54.0
+pydantic==2.14.4

@@ -21,6 +21,15 @@ services:
       - "8025:8025"
       - "1025:1025"
 
+  # Anomali skorlama servisi (hibrit riskin ML tarafı).
+  # Profil verilmedi: backend'i IDE'den çalıştırdığında da ayakta olsun diye
+  # `docker compose up` ile birlikte gelir. Port dışarı açık, böylece IDE'deki
+  # backend varsayılan 127.0.0.1:8000 ayarıyla bu kapsayıcıya ulaşır.
+  ml:
+    build: ./ml
+    ports:
+      - "8000:8000"
+
   app:
     profiles: ["full"]
     build: .
@@ -29,10 +38,14 @@ services:
         condition: service_healthy
       mailpit:
         condition: service_started
+      ml:
+        condition: service_healthy
     environment:
       SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/unilink
       SPRING_MAIL_HOST: mailpit
       SPRING_MAIL_PORT: 1025
+      # Kapsayıcı içinde 127.0.0.1 kendi localhost'udur; servis adıyla çağrılmalı.
+      APP_SECURITY_ML_BASE_URL: http://ml:8000
     ports:
       - "8080:8080"
 
